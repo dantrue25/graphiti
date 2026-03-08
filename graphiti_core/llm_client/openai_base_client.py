@@ -114,26 +114,50 @@ class BaseOpenAIClient(LLMClient):
             return self.model or DEFAULT_MODEL
 
     def _handle_structured_response(self, response: Any) -> tuple[dict[str, Any], int, int]:
-        """Handle structured response parsing and validation.
+        """Handle structured response parsing for multiple OpenAI-compatible formats.
+
+        Supports:
+        - OpenAI Responses API `responses.parse` (response.output_text, usage.input_tokens/output_tokens)
+        - OpenAI Chat Completions (including beta parse) (choices[0].message.parsed/content, usage.prompt_tokens/completion_tokens)
 
         Returns:
             tuple: (parsed_response, input_tokens, output_tokens)
         """
-        response_object = response.output_text
-
-        # Extract token usage
         input_tokens = 0
         output_tokens = 0
+
+        # Chat Completions format (including beta.chat.completions.parse)
+        if hasattr(response, 'choices') and getattr(response, 'choices', None):
+            if hasattr(response, 'usage') and response.usage:
+                input_tokens = getattr(response.usage, 'prompt_tokens', 0) or 0
+                output_tokens = getattr(response.usage, 'completion_tokens', 0) or 0
+
+            message = response.choices[0].message
+
+            if hasattr(message, 'parsed') and message.parsed:
+                # Parsed object is a Pydantic model
+                return message.parsed.model_dump(), input_tokens, output_tokens
+
+            if hasattr(message, 'content') and message.content:
+                return json.loads(message.content), input_tokens, output_tokens
+
+            if hasattr(message, 'refusal') and message.refusal:
+                raise RefusalError(message.refusal)
+
+            raise Exception(f'Invalid structured chat completion response from LLM: {response}')
+
+        # Responses API format (responses.parse)
         if hasattr(response, 'usage') and response.usage:
             input_tokens = getattr(response.usage, 'input_tokens', 0) or 0
             output_tokens = getattr(response.usage, 'output_tokens', 0) or 0
 
+        response_object = getattr(response, 'output_text', None)
         if response_object:
             return json.loads(response_object), input_tokens, output_tokens
-        elif hasattr(response, 'refusal') and response.refusal:
+        if hasattr(response, 'refusal') and response.refusal:
             raise RefusalError(response.refusal)
-        else:
-            raise Exception(f'Invalid response from LLM: {response}')
+
+        raise Exception(f'Unknown structured response format from LLM: {type(response)}')
 
     def _handle_json_response(self, response: Any) -> tuple[dict[str, Any], int, int]:
         """Handle JSON response parsing.

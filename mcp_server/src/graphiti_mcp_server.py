@@ -7,17 +7,22 @@ import argparse
 import asyncio
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from dotenv import load_dotenv
 from graphiti_core import Graphiti
+from graphiti_core.driver.neo4j_driver import Neo4jDriver
 from graphiti_core.edges import EntityEdge
+from graphiti_core.graph_queries import get_fulltext_indices, get_range_indices
 from graphiti_core.nodes import EpisodeType, EpisodicNode
 from graphiti_core.search.search_filters import SearchFilters
 from graphiti_core.utils.maintenance.graph_data_operations import clear_data
+from graphiti_core.helpers import semaphore_gather
 from mcp.server.fastmcp import FastMCP
+from neo4j.exceptions import ClientError
 from pydantic import BaseModel
 from starlette.responses import JSONResponse
 
@@ -92,6 +97,9 @@ logging.getLogger('uvicorn.access').setLevel(logging.WARNING)  # Reduce access l
 logging.getLogger('mcp.server.streamable_http_manager').setLevel(
     logging.WARNING
 )  # Reduce MCP noise
+logging.getLogger('mcp.server.lowlevel.server').setLevel(logging.WARNING)
+logging.getLogger('httpx').setLevel(logging.WARNING)
+logging.getLogger('httpcore').setLevel(logging.WARNING)
 
 
 # Patch uvicorn's logging config to use our format
@@ -99,6 +107,13 @@ def configure_uvicorn_logging():
     """Configure uvicorn loggers to match our format after they're created."""
     for logger_name in ['uvicorn', 'uvicorn.error', 'uvicorn.access']:
         uvicorn_logger = logging.getLogger(logger_name)
+        if logger_name == 'uvicorn.access':
+            uvicorn_logger.handlers.clear()
+            uvicorn_logger.propagate = False
+            uvicorn_logger.disabled = True
+            continue
+        else:
+            uvicorn_logger.setLevel(logging.INFO)
         # Remove existing handlers and add our own with proper formatting
         uvicorn_logger.handlers.clear()
         handler = logging.StreamHandler(sys.stderr)
@@ -108,6 +123,79 @@ def configure_uvicorn_logging():
 
 
 logger = logging.getLogger(__name__)
+
+
+def patch_neo4j_index_startup() -> None:
+    """Avoid duplicate and unnecessary index creation on Neo4j startup."""
+    if getattr(Neo4jDriver, '_graphiti_mcp_index_patch_applied', False):
+        return
+
+    def extract_index_name(query: str) -> str | None:
+        match = re.search(
+            r'CREATE\s+(?:FULLTEXT\s+)?INDEX\s+([A-Za-z0-9_]+)\s+IF\s+NOT\s+EXISTS',
+            query,
+            re.IGNORECASE,
+        )
+        if match:
+            return match.group(1)
+        return None
+
+    async def get_existing_index_names(self: Neo4jDriver) -> set[str]:
+        records, _, _ = await self.execute_query(
+            'SHOW INDEXES YIELD name RETURN name',
+            routing_='r',
+        )
+        return {record['name'] for record in records if record.get('name')}
+
+    async def execute_index_query(self: Neo4jDriver, query: str):
+        try:
+            return await self.execute_query(query)
+        except ClientError as e:
+            if 'EquivalentSchemaRuleAlreadyExists' in str(e):
+                logger.debug('Index already exists during concurrent creation: %s', query[:80])
+                return None
+            raise
+
+    async def build_indices_and_constraints(
+        self: Neo4jDriver, delete_existing: bool = False
+    ) -> None:
+        current_task = asyncio.current_task()
+        active_task = getattr(self, '_index_build_task', None)
+        if active_task is not None and active_task is not current_task and not active_task.done():
+            await active_task
+            return
+
+        if current_task is not None:
+            self._index_build_task = current_task
+
+        try:
+            if delete_existing:
+                await self.delete_all_indexes()
+
+            index_queries = get_range_indices(self.provider) + get_fulltext_indices(self.provider)
+            existing_index_names = (
+                set() if delete_existing else await get_existing_index_names(self)
+            )
+            missing_index_queries = [
+                query
+                for query in index_queries
+                if (index_name := extract_index_name(query)) is None
+                or index_name not in existing_index_names
+            ]
+
+            if missing_index_queries:
+                await semaphore_gather(
+                    *[execute_index_query(self, query) for query in missing_index_queries]
+                )
+        finally:
+            if getattr(self, '_index_build_task', None) is current_task:
+                self._index_build_task = None
+
+    Neo4jDriver.build_indices_and_constraints = build_indices_and_constraints
+    Neo4jDriver._graphiti_mcp_index_patch_applied = True
+
+
+patch_neo4j_index_startup()
 
 # Create global config instance - will be properly initialized later
 config: GraphitiConfig
@@ -167,6 +255,25 @@ class GraphitiService:
         self.semaphore = asyncio.Semaphore(semaphore_limit)
         self.client: Graphiti | None = None
         self.entity_types = None
+
+    async def backfill_legacy_episode_fields(self) -> int:
+        """Normalize legacy episodic nodes so required fields exist."""
+        if self.client is None:
+            raise RuntimeError('Graphiti client is not initialized')
+
+        records, _, _ = await self.client.driver.execute_query(
+            """
+            MATCH (e:Episodic)
+            WHERE e.entity_edges IS NULL
+            SET e.entity_edges = []
+            RETURN count(e) AS updated_count
+            """
+        )
+
+        if not records:
+            return 0
+
+        return int(records[0]['updated_count'] or 0)
 
     async def initialize(self) -> None:
         """Initialize the Graphiti client with factory-created components."""
@@ -278,8 +385,19 @@ class GraphitiService:
                 # Re-raise other errors
                 raise
 
-            # Build indices
-            await self.client.build_indices_and_constraints()
+            # If the driver scheduled schema initialization during construction, await it
+            # instead of running a second identical startup pass.
+            index_init_task = getattr(self.client.driver, '_index_init_task', None)
+            if index_init_task is not None:
+                await index_init_task
+            else:
+                await self.client.build_indices_and_constraints()
+
+            updated_episodes = await self.backfill_legacy_episode_fields()
+            if updated_episodes > 0:
+                logger.info(
+                    'Backfilled missing entity_edges on %s episodic nodes', updated_episodes
+                )
 
             logger.info('Successfully initialized Graphiti client')
 
@@ -864,10 +982,12 @@ async def initialize_server() -> ServerConfig:
         import graphiti_core
 
         graphiti_version = getattr(graphiti_core, '__version__', 'unknown')
+        if graphiti_version == 'unknown':
+            raise AttributeError('__version__ not available')
         logger.info(f'  - Graphiti Core: {graphiti_version}')
     except Exception:
         # Check for Docker-stored version file
-        version_file = Path('/app/.graphiti-core-version')
+        version_file = Path('/app/mcp/.graphiti-core-version')
         if version_file.exists():
             graphiti_version = version_file.read_text().strip()
             logger.info(f'  - Graphiti Core: {graphiti_version}')

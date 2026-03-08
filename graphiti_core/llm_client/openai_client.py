@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import json
 import typing
 
 from openai import AsyncOpenAI
@@ -72,33 +73,87 @@ class OpenAIClient(BaseOpenAIClient):
         reasoning: str | None = None,
         verbosity: str | None = None,
     ):
-        """Create a structured completion using OpenAI's beta parse API."""
-        # Reasoning models (gpt-5 family) don't support temperature
-        is_reasoning_model = (
-            model.startswith('gpt-5') or model.startswith('o1') or model.startswith('o3')
-        )
+        """Create a structured completion.
 
-        request_kwargs = {
-            'model': model,
-            'input': messages,  # type: ignore
-            'max_output_tokens': max_tokens,
-            'text_format': response_model,  # type: ignore
-        }
+        For official OpenAI reasoning models (gpt-5/o1/o3), use the Responses API parse endpoint.
+        For OpenAI-compatible endpoints (e.g. Ollama), fall back to Chat Completions JSON output.
+        """
+        is_reasoning_model = model.startswith(('gpt-5', 'o1', 'o3'))
 
-        temperature_value = temperature if not is_reasoning_model else None
-        if temperature_value is not None:
-            request_kwargs['temperature'] = temperature_value
+        base_url = (getattr(self.config, 'base_url', None) or '').lower()
+        is_official_openai = (not base_url) or ('api.openai.com' in base_url)
 
-        # Only include reasoning and verbosity parameters for reasoning models
-        if is_reasoning_model and reasoning is not None:
-            request_kwargs['reasoning'] = {'effort': reasoning}  # type: ignore
+        # Only try Responses API parsing when it's likely supported.
+        if is_reasoning_model and is_official_openai:
+            request_kwargs = {
+                'model': model,
+                'input': messages,  # type: ignore
+                'max_output_tokens': max_tokens,
+                'text_format': response_model,  # type: ignore
+            }
 
-        if is_reasoning_model and verbosity is not None:
-            request_kwargs['text'] = {'verbosity': verbosity}  # type: ignore
+            if temperature is not None:
+                # Reasoning models typically ignore temperature; OpenAI SDK handles this.
+                request_kwargs['temperature'] = temperature
 
-        response = await self.client.responses.parse(**request_kwargs)
+            if reasoning is not None:
+                request_kwargs['reasoning'] = {'effort': reasoning}  # type: ignore
 
-        return response
+            if verbosity is not None:
+                request_kwargs['text'] = {'verbosity': verbosity}  # type: ignore
+
+            return await self.client.responses.parse(**request_kwargs)
+
+        # Try OpenAI's structured output parse API for non-reasoning models.
+        # This may fail on OpenAI-compatible endpoints; we'll fall back if it does.
+        try:
+            request_kwargs = {
+                'model': model,
+                'messages': messages,
+                'max_tokens': max_tokens,
+                'response_format': response_model,  # type: ignore[arg-type]
+            }
+            if temperature is not None:
+                request_kwargs['temperature'] = temperature
+
+            return await self.client.beta.chat.completions.parse(**request_kwargs)
+        except Exception:
+            # Fallback: prompt-inject schema and request a JSON object via chat.completions.
+            serialized_schema = json.dumps(response_model.model_json_schema())
+            schema_instruction = (
+                f'\n\nRespond with a JSON object in the following format:\n\n{serialized_schema}'
+            )
+
+            fallback_messages: list[ChatCompletionMessageParam] = []
+            appended = False
+            for m in messages:
+                if (
+                    not appended
+                    and m.get('role') == 'user'
+                    and isinstance(m.get('content'), str)
+                ):
+                    fallback_messages.append(
+                        {'role': 'user', 'content': f'{m["content"]}{schema_instruction}'}
+                    )
+                    appended = True
+                else:
+                    fallback_messages.append(m)
+
+            if not appended and fallback_messages:
+                last = fallback_messages[-1]
+                if last.get('role') == 'system' and isinstance(last.get('content'), str):
+                    fallback_messages[-1] = {
+                        'role': 'system',
+                        'content': f'{last["content"]}{schema_instruction}',
+                    }
+
+            return await self.client.chat.completions.create(
+                model=model,
+                messages=fallback_messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                response_format={'type': 'json_object'},
+            )
 
     async def _create_completion(
         self,

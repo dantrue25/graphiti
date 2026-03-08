@@ -15,6 +15,7 @@ limitations under the License.
 """
 
 import logging
+import re
 from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from typing import Any
@@ -87,6 +88,7 @@ class Neo4jDriver(GraphDriver):
         self._next_episode_edge_ops = Neo4jNextEpisodeEdgeOperations()
         self._search_ops = Neo4jSearchOperations()
         self._graph_ops = Neo4jGraphMaintenanceOperations()
+        self._index_init_task = None
 
         # Schedule the indices and constraints to be built
         import asyncio
@@ -95,7 +97,7 @@ class Neo4jDriver(GraphDriver):
             # Try to get the current event loop
             loop = asyncio.get_running_loop()
             # Schedule the build_indices_and_constraints to run
-            loop.create_task(self.build_indices_and_constraints())
+            self._index_init_task = loop.create_task(self.build_indices_and_constraints())
         except RuntimeError:
             # No event loop running, this will be handled later
             pass
@@ -203,6 +205,20 @@ class Neo4jDriver(GraphDriver):
                 return None
             raise
 
+    def _extract_index_name(self, query: LiteralString) -> str | None:
+        match = re.search(
+            r'CREATE\s+(?:FULLTEXT\s+)?INDEX\s+([A-Za-z0-9_]+)\s+IF\s+NOT\s+EXISTS',
+            query,
+            re.IGNORECASE,
+        )
+        if match:
+            return match.group(1)
+        return None
+
+    async def _get_existing_index_names(self) -> set[str]:
+        records, _, _ = await self.execute_query('SHOW INDEXES YIELD name RETURN name', routing_='r')
+        return {record['name'] for record in records if record.get('name')}
+
     async def build_indices_and_constraints(self, delete_existing: bool = False):
         if delete_existing:
             await self.delete_all_indexes()
@@ -212,8 +228,16 @@ class Neo4jDriver(GraphDriver):
         fulltext_indices: list[LiteralString] = get_fulltext_indices(self.provider)
 
         index_queries: list[LiteralString] = range_indices + fulltext_indices
+        existing_index_names = set() if delete_existing else await self._get_existing_index_names()
+        missing_index_queries = [
+            query
+            for query in index_queries
+            if (index_name := self._extract_index_name(query)) is None
+            or index_name not in existing_index_names
+        ]
 
-        await semaphore_gather(*[self._execute_index_query(query) for query in index_queries])
+        if missing_index_queries:
+            await semaphore_gather(*[self._execute_index_query(query) for query in missing_index_queries])
 
     async def health_check(self) -> None:
         """Check Neo4j connectivity by running the driver's verify_connectivity method."""

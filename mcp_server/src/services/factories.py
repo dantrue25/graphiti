@@ -69,6 +69,13 @@ try:
 except ImportError:
     HAS_GROQ = False
 
+try:
+    from graphiti_core.llm_client.openai_generic_client import OpenAIGenericClient
+
+    HAS_OPENAI_GENERIC = True
+except ImportError:
+    HAS_OPENAI_GENERIC = False
+
 
 def _validate_api_key(provider_name: str, api_key: str | None, logger) -> str:
     """Validate API key is present.
@@ -111,7 +118,8 @@ class LLMClientFactory:
                 if not config.providers.openai:
                     raise ValueError('OpenAI provider configuration not found')
 
-                api_key = config.providers.openai.api_key
+                openai_config = config.providers.openai
+                api_key = openai_config.api_key
                 _validate_api_key('OpenAI', api_key, logger)
 
                 from graphiti_core.llm_client.config import LLMConfig as CoreLLMConfig
@@ -121,11 +129,23 @@ class LLMClientFactory:
 
                 llm_config = CoreLLMConfig(
                     api_key=api_key,
+                    base_url=openai_config.api_url,
                     model=config.model,
                     small_model=small_model,
                     temperature=config.temperature,
                     max_tokens=config.max_tokens,
                 )
+
+                # OpenAI-compatible local providers like Ollama should use the generic client.
+                is_official_openai = (
+                    openai_config.api_url is None or 'api.openai.com' in openai_config.api_url.lower()
+                )
+                if not is_official_openai:
+                    if not HAS_OPENAI_GENERIC:
+                        raise ValueError(
+                            'OpenAI generic client not available in current graphiti-core version'
+                        )
+                    return OpenAIGenericClient(config=llm_config)
 
                 # Check if this is a reasoning model (o1, o3, gpt-5 family)
                 reasoning_prefixes = ('o1', 'o3', 'gpt-5')
